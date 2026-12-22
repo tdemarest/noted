@@ -14,11 +14,14 @@ one line per item, link to `docs/plans/<plan>.md` for detail.
 ## Later
 
 - `export --all`: generate an `index.html` linking every exported note (index.json only today)
+- `noted view --export --pdf` gives WeasyPrint no base URL, so images are probably missing; `export_note_file` passes one
 
 ## Recently done
 
 Last ~10 items, newest first. Drop older ones; `git log` keeps the full history.
 
+- `noted mcp`: read-only MCP server with 12 read and 3 export tools (docs/plans/2026-12-22-mcp-server.md)
+- Cache refresh sees edits still in the `-wal` file and swaps in one merged copy atomically
 - `noted export -f <folder>` works without `--all`; lists matched folders, errors on no match
 - Export links: bare-URL autolinks, heading anchors, `--toc` for every format, unsafe run-link fix
 - `noted view` list items keep run styles and checked-item strike style

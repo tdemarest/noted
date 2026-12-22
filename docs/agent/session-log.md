@@ -15,6 +15,14 @@ history), and never let it grow past ~15 entries.
 
 <!-- entries below -->
 
+## 2026-12-22 - MCP server (`noted mcp`)
+- Decided: stdio, not HTTP as in Vouch and Riskwell, since noted has no web API. Exports only into new subdirectories of one directory fixed at launch. No raw SQL tool: note bodies are compressed protobuf and Apple's schema invites wrong answers.
+- Decided: a Python audit hook (`mcp/guard.py`) blocks writes process-wide, on top of `mode=ro` and a SQLite authorizer. It cannot see native libraries, so subprocesses are blocked too. WeasyPrint needs a temporary directory, so `tempfile` points into the cache.
+- Decided: the cache is one merged file, not three. Copy db and `-wal`, check no checkpoint happened, merge in private, `replace()`. This differs from the plan's snapshot directories but does the same with less.
+- Decided: MCP folder filters match whole names; the CLI's `-f` still matches any substring.
+- Tried and dropped: `logger.exception` in the tool wrapper (loguru prints local variables, which hold note text).
+- Open: HEIC photos are not drawn in PDFs (WeasyPrint cannot decode them).
+
 ## 2026-10-15 - export --folder implies --all
 - Decided: `-f` alone implies `--all`; `-f` with a note ID is an error rather than silently ignored. The filter stays a case-insensitive substring of the full folder path (includes subfolders), so the CLI prints the matched folder paths to expose over-broad matches.
 - Decided: a folder filter that matches nothing returns early from `export_all_notes` before creating the output dir, and the CLI exits 1 pointing at `noted list --tree`.

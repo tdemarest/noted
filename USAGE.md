@@ -20,6 +20,7 @@ A comprehensive guide to using the `noted` CLI tool for working with Apple Notes
 - [Managing the Cache](#managing-the-cache)
 - [Managing the Search Index](#managing-the-search-index)
 - [Locked Notes](#locked-notes)
+- [AI Agents (MCP)](#ai-agents-mcp)
 
 ---
 
@@ -483,7 +484,7 @@ uv run noted refresh
 
 Cache location: `~/.cache/noted/`
 
-The cache auto-refreshes when the source database is newer.
+The cache auto-refreshes when the source database, or its `-wal` file with the latest edits, is newer.
 
 ---
 
@@ -528,3 +529,73 @@ When exporting, locked notes are handled gracefully:
 ### Solution
 
 To export locked notes: unlock them in Apple Notes first, then run the export again.
+
+---
+
+## AI Agents (MCP)
+
+`noted mcp` lets an AI agent such as Claude read, search and export your notes. It cannot
+create, change or delete anything in Apple Notes.
+
+### Connect a client
+
+Run `uv sync` once, then use the full path of the launcher it creates. The client starts the
+server itself; there is nothing to keep running.
+
+Claude Code:
+
+```bash
+claude mcp add --scope user noted -- /path/to/noted/.venv/bin/noted mcp
+```
+
+Claude Desktop (Settings > Developer > Edit Config), inside `mcpServers`:
+
+```json
+"noted": {
+  "command": "/path/to/noted/.venv/bin/noted",
+  "args": ["mcp"]
+}
+```
+
+If tools answer that the database was not found or is not permitted, give the app that starts
+the server (your terminal, or the Claude app) Full Disk Access in System Settings > Privacy &
+Security, then restart that app.
+
+### Options
+
+| Option | Effect |
+|---|---|
+| `--export-dir DIR` | The only directory exports may be written to (default `~/noted-exports`) |
+| `--no-export` | Leaves the three export tools out |
+
+### Tools
+
+| Tool | Answers |
+|---|---|
+| `get_status`, `get_stats` | How current the notes are, where exports go, totals |
+| `list_folders`, `list_tags` | Folders with paths and counts, hashtags with counts |
+| `list_notes` | Notes by folder, title, tag, dates, pinned, locked, checklist, attachments, deleted |
+| `search_notes` | Full-text search with snippets ([syntax](#fts5-query-syntax)) |
+| `get_note` | A note as Markdown, text, HTML or JSON, whole or one section |
+| `get_note_outline`, `get_note_tables`, `get_note_links` | Headings, tables as rows, link targets |
+| `list_checklist_items` | Open or done items across notes |
+| `list_attachments` | Attachments by note, folder, kind or name |
+| `export_note` | One note as Markdown, JSON, HTML or PDF, with attachments, optionally as `.7z` |
+| `export_notes` | A folder, a list of notes or all notes as Markdown; `dry_run` lists the matches |
+| `export_attachments` | Attachment files on their own |
+
+In these tools a folder is matched by whole names: `work` matches `Work` and `Work/Projects`,
+not `Homework`. (`noted export -f` matches any part of the path.)
+
+PDF export cannot draw HEIC photos; the original files are exported beside the PDF.
+
+### What keeps your notes safe
+
+- SQLite never opens Apple's files. They are copied to `~/.cache/noted`, and attachments are only read.
+- The copy is opened read-only, and SQLite refuses every statement that is not a read.
+- While the server runs, Python refuses to write, rename or delete anything outside the cache and
+  the export directory, to open Apple's database with SQLite, and to start other programs. This
+  covers Python code, not native libraries.
+- Each export goes to a new directory, so nothing is overwritten.
+
+Whatever a tool returns is sent to the AI provider of the client you use.

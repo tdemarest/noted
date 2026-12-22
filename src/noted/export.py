@@ -10,8 +10,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from noted import attachments, db, display, protobuf
-from noted.models import Note
+from noted import attachments, db, display, pdf, protobuf
+from noted.models import Note, NoteContent
 
 
 @dataclass
@@ -25,6 +25,7 @@ class ExportOptions:
         folder_filter: Only export notes from this folder.
         verbose: Show detailed progress for each note.
         toc: Add a table of contents to each exported note.
+        quiet: Print nothing, not even progress bars.
     """
 
     output_dir: Path
@@ -33,6 +34,7 @@ class ExportOptions:
     folder_filter: str | None = None
     verbose: bool = False
     toc: bool = False
+    quiet: bool = False
 
 
 @dataclass
@@ -346,6 +348,120 @@ def export_single_note(
         )
 
 
+class NoteUnreadableError(RuntimeError):
+    """Raised when a note has no content to export or is locked."""
+
+
+@dataclass
+class NoteFileExport:
+    """Result of exporting one note to a file of its own.
+
+    Attributes:
+        note_path: Path of the note file (removed again when archived).
+        archive_path: Path to .7z archive if created.
+        attachments: What was exported and skipped.
+    """
+
+    note_path: Path
+    archive_path: Path | None
+    attachments: attachments.AttachmentExportResult
+
+
+def load_note(conn: sqlite3.Connection, note: Note) -> NoteContent:
+    """Parse a note's body with formatting, tables and link targets.
+
+    Args:
+        conn: Database connection.
+        note: Note to load.
+
+    Returns:
+        Parsed content.
+
+    Raises:
+        NoteUnreadableError: If the note has no content or is locked.
+    """
+    raw_data = db.get_note_content(conn, note.id)
+    if raw_data is None:
+        raise NoteUnreadableError("Note has no content.")
+    if protobuf.is_note_locked(raw_data):
+        raise NoteUnreadableError("Note is locked and cannot be exported.")
+    attachment_names = db.get_attachment_names(conn, note.id)
+    content = protobuf.parse_note_data(raw_data, attachment_names, include_formatting=True)
+    db.load_attachment_content(conn, content.attachments)
+    return content
+
+
+def export_note_file(
+    conn: sqlite3.Connection,
+    note: Note,
+    note_path: Path,
+    base_name: str,
+    toc: bool = False,
+    json_styled: bool = False,
+    create_archive: bool = False,
+    link_attachments: bool = False,
+) -> NoteFileExport:
+    """Export one note, with its attachments in a folder beside it.
+
+    Args:
+        conn: Database connection.
+        note: Note to export.
+        note_path: File to write; its suffix (.md, .json, .html, .pdf) sets the format.
+        base_name: Attachments go to ``{base_name}_attachments`` next to the file.
+        toc: Add a table of contents.
+        json_styled: Include styling metadata in JSON.
+        create_archive: Pack the file and attachments into a .7z and remove them.
+        link_attachments: Link the exported files from Markdown, HTML and PDF.
+
+    Returns:
+        NoteFileExport with the paths written.
+
+    Raises:
+        NoteUnreadableError: If the note has no content or is locked.
+        PdfUnavailableError: If PDF is asked for and WeasyPrint cannot load.
+    """
+    fmt = note_path.suffix
+    if fmt == ".pdf":
+        pdf.load_weasyprint()
+    content = load_note(conn, note)
+
+    note_path.parent.mkdir(parents=True, exist_ok=True)
+    result = attachments.export_attachments(
+        conn=conn,
+        attachments=content.attachments or [],
+        output_dir=note_path.parent,
+        base_name=base_name,
+        note=note,
+    )
+    links = [
+        (a.identifier, a.filename, a.type_uti)
+        for a in result.exported
+        if link_attachments and a.filename
+    ]
+    attachments_dir = f"{base_name}_attachments"
+
+    if fmt == ".json":
+        output = display.get_note_json(note, content, include_styling=json_styled, toc=toc)
+    elif fmt in (".html", ".pdf"):
+        output = display.get_note_html(note, content, toc=toc)
+        if links:
+            output = display.link_attachments_html(output, links, attachments_dir)
+    else:
+        output = display.get_note_markdown(note, content, toc=toc)
+        if links:
+            output = display.link_attachments_markdown(output, links, attachments_dir)
+
+    if fmt == ".pdf":
+        note_path.write_bytes(pdf.render_pdf(output, base_url=note_path.parent))
+    else:
+        note_path.write_text(output, encoding="utf-8")
+
+    archive_path = None
+    if create_archive:
+        archive_path = attachments.create_archive(note_path, note_path, result.attachments_dir)
+    return NoteFileExport(note_path=note_path, archive_path=archive_path, attachments=result)
+
+
 def export_all_notes(
     conn: sqlite3.Connection,
     options: ExportOptions,
@@ -359,14 +475,6 @@ def export_all_notes(
     Returns:
         FullExportResult with statistics and note list.
     """
-    from rich.progress import (
-        BarColumn,
-        MofNCompleteColumn,
-        Progress,
-        SpinnerColumn,
-        TextColumn,
-    )
-
     # Get all notes
     notes = db.get_all_notes(
         conn,
@@ -388,6 +496,32 @@ def export_all_notes(
             notes=[],
             errors=[],
         )
+
+    return export_notes(conn, notes, options)
+
+
+def export_notes(
+    conn: sqlite3.Connection,
+    notes: list[Note],
+    options: ExportOptions,
+) -> FullExportResult:
+    """Export the given notes to structured folder hierarchy.
+
+    Args:
+        conn: Database connection.
+        notes: Notes to export, with full folder paths.
+        options: Export configuration; the filters are not applied here.
+
+    Returns:
+        FullExportResult with statistics and note list.
+    """
+    from rich.progress import (
+        BarColumn,
+        MofNCompleteColumn,
+        Progress,
+        SpinnerColumn,
+        TextColumn,
+    )
 
     # Get folder info
     folders_raw = db.get_folders(conn)
@@ -414,7 +548,7 @@ def export_all_notes(
         BarColumn(),
         MofNCompleteColumn(),
         TextColumn("notes"),
-        disable=options.verbose,
+        disable=options.verbose or options.quiet,
     ) as progress:
         task = progress.add_task("Exporting notes...", total=len(notes))
 
@@ -503,7 +637,9 @@ def export_all_notes(
 
     # Create archive if requested
     if options.create_archive:
-        archive_path = create_full_archive(options.output_dir, verbose=options.verbose)
+        archive_path = create_full_archive(
+            options.output_dir, verbose=options.verbose or options.quiet
+        )
         full_result.archive_path = archive_path
 
     return full_result

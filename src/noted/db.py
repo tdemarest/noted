@@ -4,8 +4,11 @@ Handles copying, caching, and querying the Notes SQLite database.
 """
 
 import contextlib
+import os
 import shutil
 import sqlite3
+import tempfile
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -43,6 +46,10 @@ class DatabaseNotFoundError(FileNotFoundError):
     """
 
 
+class DatabaseBusyError(RuntimeError):
+    """Raised when Notes rewrote its database during every attempt to copy it."""
+
+
 # Apple Notes database location
 NOTES_DIR = Path.home() / "Library/Group Containers/group.com.apple.notes"
 MARKED_UP_PDF_UTI = "com.apple.paper.doc.pdf"
@@ -53,6 +60,11 @@ CACHE_DIR = Path.home() / ".cache/noted"
 
 # Files that make up the SQLite database
 DB_FILES = ["NoteStore.sqlite", "NoteStore.sqlite-shm", "NoteStore.sqlite-wal"]
+WAL_FILE = "NoteStore.sqlite-wal"
+
+# Tries at copying the live database while Notes checkpoints it
+COPY_ATTEMPTS = 5
+COPY_RETRY_SECONDS = 0.2
 
 # Apple Core Data epoch: 2001-01-01 00:00:00 UTC
 # To convert to Unix timestamp: unix_ts = apple_ts + 978307200
@@ -90,13 +102,31 @@ def _source_db_path() -> Path:
 def _source_mtime() -> float:
     """Get modification time of source database.
 
+    Recent edits sit in the -wal file until SQLite checkpoints them, so the
+    newer of the two files counts.
+
     Returns:
         Modification time as Unix timestamp.
 
     Raises:
         FileNotFoundError: If source database doesn't exist.
     """
-    return _source_db_path().stat().st_mtime
+    return _source_mtime_ns() / 1e9
+
+
+def _source_mtime_ns() -> int:
+    """Get the newest modification time of the source database and its -wal file.
+
+    Returns:
+        Modification time in nanoseconds.
+
+    Raises:
+        FileNotFoundError: If source database doesn't exist.
+    """
+    newest = _source_db_path().stat().st_mtime_ns
+    with contextlib.suppress(FileNotFoundError):
+        newest = max(newest, (NOTES_DIR / WAL_FILE).stat().st_mtime_ns)
+    return newest
 
 
 def _cache_is_fresh() -> bool:
@@ -107,20 +137,73 @@ def _cache_is_fresh() -> bool:
         cache is missing, older than the source, or the source is missing.
     """
     cached = CACHE_DIR / "NoteStore.sqlite"
-    if not cached.exists():
-        return False
     try:
-        return cached.stat().st_mtime >= _source_mtime()
+        return cached.stat().st_mtime_ns >= _source_mtime_ns()
     except FileNotFoundError:
         return False
+
+
+def _source_signature() -> tuple[int, int, bytes]:
+    """Identify the source's checkpoint state.
+
+    A checkpoint rewrites the main file, and the next write then restarts the
+    -wal file under a new header. Frames appended to the -wal change neither,
+    and SQLite ignores a partly copied last frame, so those are harmless.
+
+    Returns:
+        Size and mtime of the main file, and the -wal header.
+    """
+    stat = _source_db_path().stat()
+    header = b""
+    with contextlib.suppress(FileNotFoundError), (NOTES_DIR / WAL_FILE).open("rb") as wal:
+        header = wal.read(32)
+    return stat.st_size, stat.st_mtime_ns, header
+
+
+def _copy_source(target_dir: Path) -> int:
+    """Copy the source database and its -wal file, unchanged by a checkpoint meanwhile.
+
+    Args:
+        target_dir: Private directory to copy into.
+
+    Returns:
+        The source modification time (nanoseconds) the copy stands for.
+
+    Raises:
+        DatabaseBusyError: If Notes kept rewriting the database during every attempt.
+    """
+    for attempt in range(COPY_ATTEMPTS):
+        if attempt:
+            time.sleep(COPY_RETRY_SECONDS)
+        # Read before copying: an edit made during the copy then counts as newer.
+        mtime_ns = _source_mtime_ns()
+        before = _source_signature()
+        (target_dir / WAL_FILE).unlink(missing_ok=True)
+        shutil.copyfile(_source_db_path(), target_dir / "NoteStore.sqlite")
+        with contextlib.suppress(FileNotFoundError):
+            shutil.copyfile(NOTES_DIR / WAL_FILE, target_dir / WAL_FILE)
+        if _source_signature() == before:
+            return mtime_ns
+        logger.debug("Source database changed during the copy, retrying")
+    raise DatabaseBusyError("Apple Notes is writing to its database. Try again in a moment.")
+
+
+def _merge_wal(copy: Path) -> None:
+    """Fold a private copy's -wal file into it, leaving one self-contained file.
+
+    Args:
+        copy: Path to the copied database (never the live one).
+    """
+    with contextlib.closing(sqlite3.connect(copy)) as conn:
+        conn.execute("PRAGMA journal_mode=DELETE").fetchone()
 
 
 def ensure_cached_db() -> Path:
     """Ensure database is cached, copying if stale or missing.
 
-    Copies all SQLite files (db, wal, shm) to cache directory.
-    Only copies if source is newer than cache. The -wal and -shm files
-    are optional; the main database file is required.
+    Copies the database and its -wal file to a private directory, merges them
+    there into a single file, and moves that into place in one step. A process
+    still reading the previous copy keeps it until it closes its connection.
 
     Returns:
         Path to cached NoteStore.sqlite.
@@ -128,22 +211,29 @@ def ensure_cached_db() -> Path:
     Raises:
         DatabaseNotFoundError: If the source NoteStore.sqlite doesn't exist,
             whether or not a cached copy exists.
+        DatabaseBusyError: If no consistent copy could be taken.
     """
     source = _source_db_path()
     if not source.exists():
         raise DatabaseNotFoundError(f"Apple Notes database not found: {source}")
-    if not _cache_is_fresh():
-        logger.info("Cache stale or missing, copying database...")
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        for filename in DB_FILES:
-            src = NOTES_DIR / filename
-            if src.exists():
-                shutil.copy2(src, CACHE_DIR / filename)
-                logger.debug(f"Copied {filename}")
-        logger.info(f"Database cached to {CACHE_DIR}")
-    else:
+    cached = CACHE_DIR / "NoteStore.sqlite"
+    if _cache_is_fresh():
         logger.debug("Using cached database")
-    return CACHE_DIR / "NoteStore.sqlite"
+        return cached
+
+    logger.info("Cache stale or missing, copying database...")
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="refresh-", dir=CACHE_DIR) as tmp:
+        copy = Path(tmp) / "NoteStore.sqlite"
+        mtime_ns = _copy_source(Path(tmp))
+        _merge_wal(copy)
+        os.utime(copy, ns=(mtime_ns, mtime_ns))
+        # Left by versions that cached the three files separately.
+        for filename in DB_FILES[1:]:
+            (CACHE_DIR / filename).unlink(missing_ok=True)
+        copy.replace(cached)
+    logger.info(f"Database cached to {CACHE_DIR}")
+    return cached
 
 
 def clear_cache() -> None:
@@ -158,10 +248,42 @@ def clear_cache() -> None:
     logger.info("Cache cleared")
 
 
+# What a statement on the cached copy may do: read rows, call functions, recurse.
+_READ_ACTIONS = frozenset(
+    {
+        sqlite3.SQLITE_SELECT,
+        sqlite3.SQLITE_READ,
+        sqlite3.SQLITE_FUNCTION,
+        sqlite3.SQLITE_RECURSIVE,
+    }
+)
+
+
+def _authorize_read(
+    action: int, arg1: str | None, _arg2: str | None, _database: str | None, _trigger: str | None
+) -> int:
+    """Allow a statement only if it reads (a ``set_authorizer`` callback).
+
+    Args:
+        action: SQLite action code.
+        arg1: First argument of the action (the pragma name for a pragma).
+        _arg2: Second argument of the action.
+        _database: Database name.
+        _trigger: Trigger or view that caused the access.
+
+    Returns:
+        SQLITE_OK for reads and ``PRAGMA table_info``, otherwise SQLITE_DENY.
+    """
+    if action in _READ_ACTIONS or (action == sqlite3.SQLITE_PRAGMA and arg1 == "table_info"):
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
 def get_connection() -> sqlite3.Connection:
     """Get a read-only connection to the cached database.
 
-    Ensures database is cached first, then opens in read-only mode.
+    Ensures database is cached first, then opens in read-only mode with an
+    authorizer that refuses every statement that is not a read.
 
     Returns:
         SQLite connection in read-only mode.
@@ -172,6 +294,7 @@ def get_connection() -> sqlite3.Connection:
     db_path = ensure_cached_db()
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    conn.set_authorizer(_authorize_read)
     return conn
 
 

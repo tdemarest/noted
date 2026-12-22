@@ -154,11 +154,12 @@ def font_face_css() -> str:
     )
 
 
-def render_pdf(html: str) -> bytes:
+def render_pdf(html: str, base_url: Path | None = None) -> bytes:
     """Render an HTML document to PDF bytes, with the bundled Roboto fonts.
 
     Args:
         html: A complete HTML document. It should reference no network resources.
+        base_url: Directory that relative image and link paths start from.
 
     Returns:
         The PDF file content.
@@ -176,9 +177,9 @@ def render_pdf(html: str) -> bytes:
             base_url=f"{fonts_dir.as_uri()}/",
             font_config=font_config,
         )
-        result = weasyprint.HTML(string=html).write_pdf(
-            stylesheets=[stylesheet], font_config=font_config
-        )
+        result = weasyprint.HTML(
+            string=html, base_url=f"{base_url.resolve().as_uri()}/" if base_url else None
+        ).write_pdf(stylesheets=[stylesheet], font_config=font_config)
     if result is None:
         raise RuntimeError("PDF generation failed")
     return result

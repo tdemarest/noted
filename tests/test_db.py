@@ -1,5 +1,6 @@
 """Tests for noted.db."""
 
+import os
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -8,6 +9,7 @@ from unittest.mock import patch
 import pytest
 
 from noted.db import (
+    DatabaseBusyError,
     DatabaseNotFoundError,
     _cache_is_fresh,
     _source_db_path,
@@ -89,16 +91,98 @@ def test_ensure_cached_db_missing_source_with_cache(tmp_path: Path) -> None:
     assert str(source_dir / "NoteStore.sqlite") in str(exc_info.value)
 
 
+def _write_marker(path: Path, value: str) -> None:
+    """Create a one-row database.
+
+    Args:
+        path: File to create.
+        value: The row's value.
+    """
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE marker (value TEXT)")
+    conn.execute("INSERT INTO marker VALUES (?)", (value,))
+    conn.commit()
+    conn.close()
+
+
+def _read_marker(path: Path) -> list[str]:
+    """Read the rows ``_write_marker`` and the WAL test write.
+
+    Args:
+        path: Database to read.
+
+    Returns:
+        The values in insertion order.
+    """
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    values = [row[0] for row in conn.execute("SELECT value FROM marker")]
+    conn.close()
+    return values
+
+
 def test_ensure_cached_db_copies_without_wal_shm(tmp_path: Path) -> None:
     """Test that the -wal and -shm files remain optional when caching."""
     source_dir = tmp_path / "source"
     source_dir.mkdir()
-    (source_dir / "NoteStore.sqlite").write_bytes(b"source")
+    _write_marker(source_dir / "NoteStore.sqlite", "source")
     cache_dir = tmp_path / "cache"
     with patch("noted.db.NOTES_DIR", source_dir), patch("noted.db.CACHE_DIR", cache_dir):
         cached = ensure_cached_db()
     assert cached == cache_dir / "NoteStore.sqlite"
-    assert cached.read_bytes() == b"source"
+    assert _read_marker(cached) == ["source"]
+    assert [p.name for p in cache_dir.iterdir()] == ["NoteStore.sqlite"]
+
+
+def test_ensure_cached_db_picks_up_wal_only_edit(tmp_path: Path) -> None:
+    """Test that an edit still in the -wal file refreshes the cache and is readable."""
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source = source_dir / "NoteStore.sqlite"
+    writer = sqlite3.connect(source)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("CREATE TABLE marker (value TEXT)")
+    writer.execute("INSERT INTO marker VALUES ('old')")
+    writer.commit()
+    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    with (
+        patch("noted.db.NOTES_DIR", source_dir),
+        patch("noted.db.CACHE_DIR", tmp_path / "cache"),
+    ):
+        cached = ensure_cached_db()
+        assert _cache_is_fresh()
+        reader = sqlite3.connect(f"file:{cached}?mode=ro", uri=True)
+        main_before = source.read_bytes()
+
+        writer.execute("INSERT INTO marker VALUES ('new')")
+        writer.commit()
+        wal = source_dir / "NoteStore.sqlite-wal"
+        later = source.stat().st_mtime_ns + 1_000_000_000
+        os.utime(wal, ns=(later, later))
+
+        assert source.read_bytes() == main_before
+        assert not _cache_is_fresh()
+        assert _read_marker(ensure_cached_db()) == ["old", "new"]
+        # The connection opened before the refresh still reads its own copy
+        assert reader.execute("SELECT value FROM marker").fetchall() == [("old",)]
+        reader.close()
+    writer.close()
+
+
+def test_ensure_cached_db_retries_then_reports_busy(tmp_path: Path) -> None:
+    """Test that a source rewritten during every copy is refused, keeping the old cache."""
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    _write_marker(source_dir / "NoteStore.sqlite", "source")
+    signatures = iter([(n, n, b"") for n in range(20)])
+    with (
+        patch("noted.db.NOTES_DIR", source_dir),
+        patch("noted.db.CACHE_DIR", tmp_path / "cache"),
+        patch("noted.db.COPY_RETRY_SECONDS", 0),
+        patch("noted.db._source_signature", side_effect=lambda: next(signatures)),
+        pytest.raises(DatabaseBusyError),
+    ):
+        ensure_cached_db()
+    assert list((tmp_path / "cache").iterdir()) == []
 
 
 def test_clear_cache(tmp_path: Path) -> None:
@@ -134,7 +218,7 @@ def test_get_connection(tmp_path: Path) -> None:
         conn = get_connection()
         assert conn is not None
         # Verify it's read-only by trying to write
-        with pytest.raises(sqlite3.OperationalError, match=r"(?i)readonly"):
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
             conn.execute("INSERT INTO test VALUES (1)")
             conn.commit()
         conn.close()

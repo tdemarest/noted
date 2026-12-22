@@ -10,6 +10,8 @@ dependencies = [
     "betterproto2>=0.10.0",
     "py7zr>=1.1.3",
     "weasyprint>=70.0",
+    "mcp>=2.4.0",
+    "pydantic>=2.12.0",
 ]
 
 [project.scripts]
@@ -80,7 +82,7 @@ markers = [
 
 [tool.pyrefly]
 project_includes = ["src", "tests"]
-search_path = ["src"]
+search_path = ["src", "tests"]
 
 [tool.deptry]
 # The package imports itself as `noted` under the src/ layout.

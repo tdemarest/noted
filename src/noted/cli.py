@@ -702,66 +702,35 @@ def export(
             else:
                 base_path = output.with_suffix("")
 
-            # Get note content
-            raw_data = db.get_note_content(conn, note.id)
-            if raw_data is None:
-                conn.close()
-                display.display_error("Note has no content.")
-                raise typer.Exit(code=1)
-
-            if protobuf.is_note_locked(raw_data):
-                conn.close()
-                display.display_error("Note is locked and cannot be exported.")
-                raise typer.Exit(code=1)
-
-            # Parse and export
-            attachment_names = db.get_attachment_names(conn, note.id)
-            content = protobuf.parse_note_data(raw_data, attachment_names, include_formatting=True)
-
-            db.load_attachment_content(conn, content.attachments)
-
-            # Determine output format and generate content
             if fmt_json or fmt_json_styled:
-                output_content = display.get_note_json(
-                    note, content, include_styling=fmt_json_styled, toc=toc
-                )
                 ext = ".json"
             elif fmt_html:
-                output_content = display.get_note_html(note, content, toc=toc)
                 ext = ".html"
             else:
                 # Markdown: explicit --markdown or no format flag given
-                output_content = display.get_note_markdown(note, content, toc=toc)
                 ext = ".md"
 
-            # Write to file
-            note_path = base_path.with_suffix(ext)
-            note_path.parent.mkdir(parents=True, exist_ok=True)
-            note_path.write_text(output_content, encoding="utf-8")
-
-            # Export attachments (for all formats)
-            att_result = attachments.AttachmentExportResult(
-                exported=[], skipped=[], manifest_path=None, attachments_dir=None
-            )
-            if content.attachments:
-                att_result = attachments.export_attachments(
-                    conn=conn,
-                    attachments=content.attachments,
-                    output_dir=base_path.parent,
-                    base_name=base_name,
-                    note=note,
+            try:
+                exported = export_module.export_note_file(
+                    conn,
+                    note,
+                    base_path.with_suffix(ext),
+                    base_name,
+                    toc=toc,
+                    json_styled=fmt_json_styled,
+                    create_archive=zip_archive,
                 )
+            except export_module.NoteUnreadableError as e:
+                display.display_error(str(e))
+                raise typer.Exit(code=1) from None
+            finally:
+                conn.close()
+            att_result = exported.attachments
 
-            conn.close()
-
-            # Create archive if requested
-            if zip_archive:
-                archive_path = attachments.create_archive(
-                    base_path, note_path, att_result.attachments_dir
-                )
-                display.display_success(f"Created archive: {archive_path}")
+            if exported.archive_path:
+                display.display_success(f"Created archive: {exported.archive_path}")
             else:
-                display.display_success(f"Exported to {note_path}")
+                display.display_success(f"Exported to {exported.note_path}")
 
             if att_result.exported:
                 display.display_success(f"Exported {len(att_result.exported)} attachments")
@@ -789,3 +758,31 @@ def export(
 
 if __name__ == "__main__":
     app()
+
+
+@app.command("mcp")
+def mcp_cmd(
+    export_dir: Path = typer.Option(
+        Path("~/noted-exports"),
+        "--export-dir",
+        help="The only directory the export tools may write to.",
+    ),
+    no_export: bool = typer.Option(
+        False,
+        "--no-export",
+        help="Leave the export tools out.",
+    ),
+) -> None:
+    """Serve your notes to an AI agent over MCP (stdio), without write access to Notes.
+
+    Started by the MCP client, not by hand.
+    """
+    # The SDK is slow to load and no other command needs it.
+    from noted.mcp import server
+
+    try:
+        checked = None if no_export else server.checked_export_dir(export_dir)
+    except ValueError as e:
+        display.display_error(str(e))
+        raise typer.Exit(code=1) from None
+    server.serve(checked)

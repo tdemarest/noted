@@ -11,6 +11,8 @@ Python 3.14 (`requires-python = ">=3.14"`; no `.python-version` file, `uv run py
 | loguru | 0.7.3 | Logging (`cli.py` configures stderr sinks with `colorize=True`) | `logger.remove()` then re-add per run; WARNING level unless `--debug`. |
 | betterproto2 | 0.10.0 | Protobuf parsing of note content (`protobuf.py`, `tables.py`) | Pre-1.0, API may shift. Unset message fields are `None`, not empty messages. Replaces the old betterproto. |
 | py7zr | 1.1.3 | 7z archive creation for exports (`attachments.py`) | None known. |
+| mcp | 2.4.0 | MCP server behind `noted mcp` (`src/noted/mcp/`) | Official SDK, `MCPServer` over stdio; not the separate `fastmcp` package. Loaded only by the `mcp` command. It ignores unknown tool arguments unless the argument model is rebuilt with `extra="forbid"` (`server._strict_tool`). |
+| pydantic | 2.14.4 | Tool answer models (`src/noted/mcp/`) | Also a dependency of mcp. |
 | weasyprint | 70.0 | HTML to PDF export | On macOS with uv-managed Python needs `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib` so it finds Pango/Cairo. |
 
 ## Dev dependencies (group `dev`)

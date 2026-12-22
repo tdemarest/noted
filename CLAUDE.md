@@ -7,6 +7,10 @@ view, search (FTS5), stats, and export (Markdown, JSON, HTML, PDF, with attachme
 Development operates on a cached copy of the database; write operations are not
 implemented yet. See [USAGE.md](USAGE.md) for commands and `uv run noted --help`.
 
+`noted mcp` serves the notes to AI agents (`src/noted/mcp/`, [plan](docs/plans/2026-12-22-mcp-server.md)).
+It must stay unable to write to Apple's files: `guard.py` blocks writes outside the cache and the
+export directory, and a new tool must be added to `tests/test_mcp_stdio.py`, which checks that.
+
 Stack, locked versions, gotchas and daily commands: [docs/tech-stack.md](docs/tech-stack.md).
 
 ## Apple Database Structure
@@ -28,7 +32,7 @@ Column-level detail lives in `docs/apple-notes-*.md` (start with
   - The WAL file is: NoteStore.sqlite-wal
 - Make copies of the sqlite files and never operate on the live versions. Get the copy
   from `ensure_cached_db()` in `src/noted/db.py`, which copies the database with its
-  `-wal` and `-shm` files into `~/.cache/noted` (`CACHE_DIR`). Copying only
+  `-wal` file and merges them into one file in `~/.cache/noted` (`CACHE_DIR`). Copying only
   `NoteStore.sqlite` drops recent changes that are still in the WAL.
 
 - Use read only mode in development:
